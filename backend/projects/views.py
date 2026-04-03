@@ -128,6 +128,7 @@ class ProjectDetailView(APIView):
     
     Endpoints:
         GET /api/projects/{id}/    - Get project details
+        DELETE /api/projects/{id}/ - Permanently delete project
     
     Authentication:
         Requires JWT Bearer token
@@ -168,4 +169,24 @@ class ProjectDetailView(APIView):
         
         serializer = ProjectSerializer(project)
         return success_response(data=serializer.data)
+
+    def delete(self, request, project_id):
+        """
+        Permanently delete a project by ID.
+
+        Args:
+            project_id: Project ID from URL
+
+        Returns:
+            200: Project deleted successfully
+            404: Project not found
+        """
+        try:
+            # Only allow deleting user's own active projects
+            project = Project.objects.get(id=project_id, is_active=True, user=request.user)
+        except Project.DoesNotExist:
+            return not_found_response("Project")
+
+        project.delete()
+        return success_response(message="Project deleted successfully")
 

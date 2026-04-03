@@ -9,11 +9,12 @@ Fetches policy documents and detects wildcard permissions.
 import boto3
 import logging
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional
-from botocore.exceptions import ClientError
+from typing import List, Dict, Optional, Tuple
+from botocore.exceptions import ClientError, NoCredentialsError, ParamValidationError
 
 # Configure logging
 logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO)
 
 
 @dataclass
@@ -48,6 +49,17 @@ class ScanSummary:
     compliant_count: int = 0
     findings: List[Finding] = field(default_factory=list)
     error: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
+    
+    @property
+    def is_empty(self) -> bool:
+        """Check if scan returned no data."""
+        return self.total_entities == 0 and not self.error
+    
+    @property
+    def has_findings(self) -> bool:
+        """Check if scan found any issues."""
+        return len(self.findings) > 0
 
 
 # High-risk policy names
@@ -63,14 +75,84 @@ class IAMScanner:
     
     def __init__(self, access_key: str, secret_key: str, region: str = 'us-east-1'):
         """Initialize scanner with AWS credentials."""
-        self.iam = boto3.client(
-            "iam",
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            region_name=region
-        )
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.region = region
+        self.iam = None
+        self.sts = None
         self.findings: List[Finding] = []
         self.errors: List[str] = []
+        self.credentials_valid = False
+        self.account_id = None
+        
+        # Log initialization (mask sensitive data)
+        logger.info(f"[SCAN] IAMScanner initialized with region={region}")
+        logger.info(f"[SCAN] Access key: {access_key[:8]}...{access_key[-4:] if len(access_key) > 12 else ''}")
+        logger.info(f"[SCAN] Secret key length: {len(secret_key)} chars")
+        logger.info(f"[SCAN] Secret key preview: {secret_key[:4]}...{secret_key[-4:] if len(secret_key) > 8 else ''}")
+        
+        # Warn if credentials appear to be masked
+        if '*' in secret_key:
+            logger.error("[SCAN] WARNING: Secret key contains asterisks - may be masked/invalid!")
+    
+    def validate_credentials(self) -> Tuple[bool, str]:
+        """
+        Validate AWS credentials using STS get_caller_identity().
+        Returns (is_valid, message).
+        """
+        try:
+            logger.info("[SCAN] Validating AWS credentials with STS...")
+            
+            self.sts = boto3.client(
+                "sts",
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                region_name=self.region
+            )
+            
+            # Call get_caller_identity to validate credentials
+            identity = self.sts.get_caller_identity()
+            self.account_id = identity.get("Account")
+            arn = identity.get("Arn")
+            
+            logger.info(f"[SCAN] Credentials validated. Account: {self.account_id}, ARN: {arn}")
+            
+            # Now initialize the IAM client
+            self.iam = boto3.client(
+                "iam",
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                region_name=self.region
+            )
+            
+            self.credentials_valid = True
+            return True, f"Credentials valid for account {self.account_id}"
+            
+        except NoCredentialsError as e:
+            error_msg = "No AWS credentials provided"
+            logger.error(f"[SCAN ERROR] {error_msg}")
+            return False, error_msg
+            
+        except ClientError as e:
+            error_code = e.response.get('Error', {}).get('Code', 'Unknown')
+            error_msg = e.response.get('Error', {}).get('Message', str(e))
+            
+            if error_code == 'InvalidClientTokenId':
+                error_msg = "Invalid AWS Access Key ID"
+            elif error_code == 'SignatureDoesNotMatch':
+                error_msg = "Invalid AWS Secret Access Key"
+            elif error_code == 'ExpiredToken':
+                error_msg = "AWS credentials have expired"
+            elif error_code == 'AccessDenied':
+                error_msg = "AWS credentials lack permissions for STS"
+            
+            logger.error(f"[SCAN ERROR] Credential validation failed: {error_msg}")
+            return False, error_msg
+            
+        except Exception as e:
+            error_msg = f"Unexpected error validating credentials: {str(e)}"
+            logger.error(f"[SCAN ERROR] {error_msg}")
+            return False, error_msg
     
     def _get_policy_document(self, policy_arn: str) -> Optional[Dict]:
         """
@@ -133,23 +215,60 @@ class IAMScanner:
             if effect != "Allow":
                 continue
             
+            statement_has_full_wildcard = False
+            statement_has_service_wildcard = False
+
             # Check for wildcard actions
             for action in actions:
                 if action == "*" or action == "*:*":
+                    statement_has_full_wildcard = True
                     issues.append({
                         "action": action,
                         "resource": str(resources),
-                        "issue": "Wildcard Action (*) - Full service access"
+                        "issue": "Wildcard Action (*) - Full service access",
+                        "severity": "critical",
                     })
                     logger.info(f"[SCAN] RISK FOUND in {policy_name}: Action={action}")
                 elif action.endswith(":*"):
+                    statement_has_service_wildcard = True
                     # Service-level wildcard like "s3:*" or "iam:*"
                     issues.append({
                         "action": action,
                         "resource": str(resources),
-                        "issue": f"Service wildcard ({action}) - Full access to service"
+                        "issue": f"Service wildcard ({action}) - Full access to service",
+                        "severity": "high",
                     })
                     logger.info(f"[SCAN] RISK FOUND in {policy_name}: Action={action}")
+
+            # Medium risk: multiple specific actions on all resources, with no wildcard actions.
+            if (
+                len(actions) > 1
+                and "*" in resources
+                and not statement_has_full_wildcard
+                and not statement_has_service_wildcard
+            ):
+                issues.append({
+                    "action": "MULTIPLE_SPECIFIC_ACTIONS",
+                    "resource": "*",
+                    "issue": "Multiple specific actions on all resources (*)",
+                    "severity": "medium",
+                })
+                logger.info(f"[SCAN] RISK FOUND in {policy_name}: Multiple specific actions with Resource=*")
+
+            # Low risk: single specific action on specific resources only.
+            if (
+                len(actions) == 1
+                and "*" not in resources
+                and not statement_has_full_wildcard
+                and not statement_has_service_wildcard
+            ):
+                issues.append({
+                    "action": actions[0],
+                    "resource": str(resources),
+                    "issue": "Single specific action on specific resources",
+                    "severity": "low",
+                })
+                logger.info(f"[SCAN] LOW RISK in {policy_name}: Action={actions[0]}, Resource={resources}")
             
             # Check for wildcard resources with Allow all actions
             for resource in resources:
@@ -191,7 +310,18 @@ class IAMScanner:
         issues = self._analyze_policy_document(document, policy_name)
         
         if issues:
-            risk_level = "high"
+            # Severity precedence: critical > high > medium > low.
+            has_critical = any(i.get("severity") == "critical" for i in issues)
+            has_high = any(i.get("severity") == "high" for i in issues)
+            has_medium = any(i.get("severity") == "medium" for i in issues)
+            if has_critical:
+                risk_level = "critical"
+            elif has_high:
+                risk_level = "high"
+            elif has_medium:
+                risk_level = "medium"
+            else:
+                risk_level = "low"
             issue_detected = "; ".join([i["issue"] for i in issues])
             return risk_level, issue_detected, document
         
@@ -218,14 +348,14 @@ class IAMScanner:
                     policy_name, policy_arn
                 )
                 
-                if risk_level == "high":
+                if risk_level in ("low", "medium", "high", "critical"):
                     finding = Finding(
                         entity_id=user["UserId"],
                         entity_name=user_name,
                         entity_type="user",
                         entity_arn=user["Arn"],
                         excess_permission="*:*" if "Wildcard" in issue_detected else policy_name,
-                        risk_level="high",
+                        risk_level=risk_level,
                         description=f"User {user_name} has excessive permissions",
                         recommendation="Apply least privilege principle - remove wildcard permissions",
                         issue_detected=issue_detected,
@@ -233,8 +363,15 @@ class IAMScanner:
                         policy_document=document
                     )
                     self.findings.append(finding)
-                    summary.high_count += 1
-                    logger.info(f"[SCAN]   HIGH RISK: {issue_detected}")
+                    if risk_level == "critical":
+                        summary.critical_count += 1
+                    elif risk_level == "low":
+                        summary.low_count += 1
+                    elif risk_level == "medium":
+                        summary.medium_count += 1
+                    else:
+                        summary.high_count += 1
+                    logger.info(f"[SCAN]   {risk_level.upper()} RISK: {issue_detected}")
                     
                 elif risk_level == "unknown":
                     # Policy fetch error - still report it
@@ -285,14 +422,14 @@ class IAMScanner:
                     policy_name, policy_arn
                 )
                 
-                if risk_level == "high":
+                if risk_level in ("low", "medium", "high", "critical"):
                     finding = Finding(
                         entity_id=role["RoleId"],
                         entity_name=role_name,
                         entity_type="role",
                         entity_arn=role["Arn"],
                         excess_permission="*:*" if "Wildcard" in issue_detected else policy_name,
-                        risk_level="high",
+                        risk_level=risk_level,
                         description=f"Role {role_name} has excessive permissions",
                         recommendation="Apply least privilege principle - remove wildcard permissions",
                         issue_detected=issue_detected,
@@ -300,8 +437,15 @@ class IAMScanner:
                         policy_document=document
                     )
                     self.findings.append(finding)
-                    summary.high_count += 1
-                    logger.info(f"[SCAN]   HIGH RISK: {issue_detected}")
+                    if risk_level == "critical":
+                        summary.critical_count += 1
+                    elif risk_level == "low":
+                        summary.low_count += 1
+                    elif risk_level == "medium":
+                        summary.medium_count += 1
+                    else:
+                        summary.high_count += 1
+                    logger.info(f"[SCAN]   {risk_level.upper()} RISK: {issue_detected}")
                     
                 elif risk_level == "unknown":
                     finding = Finding(
@@ -324,6 +468,132 @@ class IAMScanner:
             logger.error(f"[SCAN ERROR] {error_msg}")
             self.errors.append(error_msg)
     
+    def _scan_policy(self, policy: Dict, summary: ScanSummary):
+        """Scan a standalone managed policy for risky permissions."""
+        policy_name = policy["PolicyName"]
+        policy_arn = policy["Arn"]
+        
+        logger.info(f"[SCAN] Scanning policy: {policy_name}")
+        
+        try:
+            risk_level, issue_detected, document = self._check_policy_risk(
+                policy_name, policy_arn
+            )
+            
+            if risk_level in ("low", "medium", "high", "critical"):
+                finding = Finding(
+                    entity_id=policy.get("PolicyId", policy_arn),
+                    entity_name=policy_name,
+                    entity_type="policy",
+                    entity_arn=policy_arn,
+                    excess_permission="*:*" if "Wildcard" in issue_detected else policy_name,
+                    risk_level=risk_level,
+                    description=f"Policy {policy_name} has excessive permissions",
+                    recommendation="Apply least privilege principle - remove wildcard permissions",
+                    issue_detected=issue_detected,
+                    policy_name=policy_name,
+                    policy_document=document
+                )
+                self.findings.append(finding)
+                if risk_level == "critical":
+                    summary.critical_count += 1
+                elif risk_level == "low":
+                    summary.low_count += 1
+                elif risk_level == "medium":
+                    summary.medium_count += 1
+                else:
+                    summary.high_count += 1
+                logger.info(f"[SCAN]   {risk_level.upper()} RISK: {issue_detected}")
+                
+            elif risk_level == "unknown":
+                finding = Finding(
+                    entity_id=policy.get("PolicyId", policy_arn),
+                    entity_name=policy_name,
+                    entity_type="policy",
+                    entity_arn=policy_arn,
+                    excess_permission="ERROR",
+                    risk_level="unknown",
+                    description=f"Could not analyze policy {policy_name}",
+                    recommendation="Manually review this policy",
+                    issue_detected=issue_detected,
+                    policy_name=policy_name
+                )
+                self.findings.append(finding)
+                logger.warning(f"[SCAN]   ERROR: {issue_detected}")
+                
+        except Exception as e:
+            error_msg = f"Failed to scan policy {policy_name}: {str(e)}"
+            logger.error(f"[SCAN ERROR] {error_msg}")
+            self.errors.append(error_msg)
+    
+    def _scan_group(self, group: Dict, summary: ScanSummary):
+        """Scan a single group's attached policies."""
+        group_name = group["GroupName"]
+        
+        logger.info(f"[SCAN] Scanning group: {group_name}")
+        
+        try:
+            # Get attached managed policies
+            attached = self.iam.list_attached_group_policies(
+                GroupName=group_name
+            )["AttachedPolicies"]
+            
+            logger.info(f"[SCAN]   Found {len(attached)} attached policies")
+            
+            for policy in attached:
+                policy_name = policy["PolicyName"]
+                policy_arn = policy["PolicyArn"]
+                
+                risk_level, issue_detected, document = self._check_policy_risk(
+                    policy_name, policy_arn
+                )
+                
+                if risk_level in ("low", "medium", "high", "critical"):
+                    finding = Finding(
+                        entity_id=group["GroupId"],
+                        entity_name=group_name,
+                        entity_type="group",
+                        entity_arn=group["Arn"],
+                        excess_permission="*:*" if "Wildcard" in issue_detected else policy_name,
+                        risk_level=risk_level,
+                        description=f"Group {group_name} has excessive permissions",
+                        recommendation="Apply least privilege principle - remove wildcard permissions",
+                        issue_detected=issue_detected,
+                        policy_name=policy_name,
+                        policy_document=document
+                    )
+                    self.findings.append(finding)
+                    if risk_level == "critical":
+                        summary.critical_count += 1
+                    elif risk_level == "low":
+                        summary.low_count += 1
+                    elif risk_level == "medium":
+                        summary.medium_count += 1
+                    else:
+                        summary.high_count += 1
+                    logger.info(f"[SCAN]   {risk_level.upper()} RISK: {issue_detected}")
+                    
+                elif risk_level == "unknown":
+                    finding = Finding(
+                        entity_id=group["GroupId"],
+                        entity_name=group_name,
+                        entity_type="group",
+                        entity_arn=group["Arn"],
+                        excess_permission="ERROR",
+                        risk_level="unknown",
+                        description=f"Could not analyze policy for group {group_name}",
+                        recommendation="Manually review this policy",
+                        issue_detected=issue_detected,
+                        policy_name=policy_name
+                    )
+                    self.findings.append(finding)
+                    logger.warning(f"[SCAN]   ERROR: {issue_detected}")
+                    
+        except ClientError as e:
+            error_msg = f"Failed to scan group {group_name}: {e.response['Error']['Message']}"
+            logger.error(f"[SCAN ERROR] {error_msg}")
+            self.errors.append(error_msg)
+    
     def scan(self, scan_users=True, scan_roles=True, scan_policies=True, scan_groups=True) -> ScanSummary:
         """Execute IAM scan and return findings."""
         summary = ScanSummary()
@@ -332,55 +602,128 @@ class IAMScanner:
         logger.info("[SCAN] STARTING IAM SECURITY SCAN")
         logger.info("=" * 50)
         
+        # Step 1: Validate credentials first
+        is_valid, validation_msg = self.validate_credentials()
+        if not is_valid:
+            logger.error(f"[SCAN] Credential validation failed: {validation_msg}")
+            summary.error = f"AWS credential validation failed: {validation_msg}"
+            return summary
+        
+        logger.info(f"[SCAN] Credentials validated for account: {self.account_id}")
+        
         try:
             # ---- Scan Users ----
             if scan_users:
-                logger.info("[SCAN] Fetching IAM users...")
-                users = self.iam.list_users()["Users"]
-                summary.total_users = len(users)
-                logger.info(f"[SCAN] Found {len(users)} users")
-                
-                for user in users:
-                    self._scan_user(user, summary)
+                try:
+                    logger.info("[SCAN] Fetching IAM users...")
+                    users_response = self.iam.list_users()
+                    users = users_response.get("Users", [])
+                    summary.total_users = len(users)
+                    logger.info(f"[SCAN] Found {len(users)} users")
+                    
+                    for user in users:
+                        self._scan_user(user, summary)
+                        
+                except ClientError as e:
+                    error_msg = f"Failed to list IAM users: {e.response['Error']['Message']}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
+                except Exception as e:
+                    error_msg = f"Unexpected error listing users: {str(e)}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
             
             # ---- Scan Roles ----
             if scan_roles:
-                logger.info("[SCAN] Fetching IAM roles...")
-                roles = self.iam.list_roles()["Roles"]
-                summary.total_roles = len(roles)
-                logger.info(f"[SCAN] Found {len(roles)} roles")
-                
-                for role in roles:
-                    self._scan_role(role, summary)
+                try:
+                    logger.info("[SCAN] Fetching IAM roles...")
+                    roles_response = self.iam.list_roles()
+                    roles = roles_response.get("Roles", [])
+                    summary.total_roles = len(roles)
+                    logger.info(f"[SCAN] Found {len(roles)} roles")
+                    
+                    for role in roles:
+                        self._scan_role(role, summary)
+                        
+                except ClientError as e:
+                    error_msg = f"Failed to list IAM roles: {e.response['Error']['Message']}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
+                except Exception as e:
+                    error_msg = f"Unexpected error listing roles: {str(e)}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
+            
+            # ---- Standalone Policy Scan (Disabled) ----
+            # Keep policy risk analysis for attached entity policies, but do not
+            # emit policies as independent findings/entities.
+            if scan_policies:
+                logger.info("[SCAN] Standalone policy entity scan is disabled; policy risks are reported under users/roles/groups")
+            
+            # ---- Scan Groups ----
+            if scan_groups:
+                try:
+                    logger.info("[SCAN] Fetching IAM groups...")
+                    groups_response = self.iam.list_groups()
+                    groups = groups_response.get("Groups", [])
+                    summary.total_groups = len(groups)
+                    logger.info(f"[SCAN] Found {len(groups)} groups")
+                    
+                    for group in groups:
+                        self._scan_group(group, summary)
+                        
+                except ClientError as e:
+                    error_msg = f"Failed to list IAM groups: {e.response['Error']['Message']}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
+                except Exception as e:
+                    error_msg = f"Unexpected error listing groups: {str(e)}"
+                    logger.error(f"[SCAN ERROR] {error_msg}")
+                    self.errors.append(error_msg)
             
             # Calculate totals
-            summary.total_entities = summary.total_users + summary.total_roles
+            summary.total_entities = summary.total_users + summary.total_roles + summary.total_groups
             summary.findings = self.findings
             
             # If no findings, mark as compliant
             if not self.findings:
                 summary.compliant_count = summary.total_entities
             
-            # If there were errors during scan, include them
+            # If there were non-critical errors during scan, include them as warning
             if self.errors:
-                summary.error = f"Scan completed with {len(self.errors)} errors: " + "; ".join(self.errors[:3])
+                logger.warning(f"[SCAN] Scan completed with {len(self.errors)} non-critical errors")
+                # Don't set summary.error - these are non-fatal errors
             
             logger.info("=" * 50)
             logger.info(f"[SCAN] SCAN COMPLETE")
             logger.info(f"[SCAN] Total entities: {summary.total_entities}")
+            logger.info(f"[SCAN] Users: {summary.total_users}, Roles: {summary.total_roles}, Groups: {summary.total_groups}")
             logger.info(f"[SCAN] High risk findings: {summary.high_count}")
-            logger.info(f"[SCAN] Errors: {len(self.errors)}")
+            logger.info(f"[SCAN] Non-critical errors: {len(self.errors)}")
             logger.info("=" * 50)
             
             return summary
             
+        except NoCredentialsError as e:
+            error_msg = "No AWS credentials configured"
+            logger.error(f"[SCAN FAILED] {error_msg}")
+            summary.error = error_msg
+            return summary
         except ClientError as e:
-            error_msg = f"AWS API Error: {e.response['Error']['Message']}"
+            error_code = e.response.get('Error', {}).get('Code', 'Unknown')
+            error_msg = e.response.get('Error', {}).get('Message', str(e))
+            logger.error(f"[SCAN FAILED] AWS API Error ({error_code}): {error_msg}")
+            summary.error = f"AWS API Error: {error_msg}"
+            return summary
+        except ParamValidationError as e:
+            error_msg = f"Invalid AWS parameters: {str(e)}"
             logger.error(f"[SCAN FAILED] {error_msg}")
             summary.error = error_msg
             return summary
         except Exception as e:
+            import traceback
             error_msg = f"Scan failed: {str(e)}"
             logger.error(f"[SCAN FAILED] {error_msg}")
+            logger.error(f"[SCAN FAILED] Traceback:\n{traceback.format_exc()}")
             summary.error = error_msg
             return summary

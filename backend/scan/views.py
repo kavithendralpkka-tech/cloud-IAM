@@ -11,6 +11,7 @@ Endpoints:
     GET  /api/scan/project/{id}/    - List scans for project
 """
 
+import logging
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -34,6 +35,9 @@ from utils.responses import (
     validation_error_response,
     error_response,
 )
+
+# Configure logging
+logger = logging.getLogger(__name__)
 
 
 # ====================================
@@ -89,9 +93,26 @@ class StartScanView(APIView):
         # Verify cloud connection exists
         connection = CloudConnection.get_project_connection(project_id)
         if not connection:
+            logger.error(f"[SCAN VIEW] No cloud connection found for project {project_id}")
             return error_response(
                 message="No valid cloud connection found. Please connect to AWS first.",
                 code="NO_CONNECTION",
+                status_code=400
+            )
+        
+        # Log connection info (mask sensitive data)
+        logger.info(f"[SCAN VIEW] Found connection for project {project_id}")
+        logger.info(f"[SCAN VIEW] Access key: {connection.access_key[:8]}...{connection.access_key[-4:] if len(connection.access_key) > 12 else ''}")
+        logger.info(f"[SCAN VIEW] Secret key length: {len(connection.secret_key)} chars")
+        logger.info(f"[SCAN VIEW] Secret key preview: {connection.secret_key[:4]}...{connection.secret_key[-4:] if len(connection.secret_key) > 8 else ''}")
+        logger.info(f"[SCAN VIEW] Region: {connection.region}")
+        
+        # Validate that secret key is not masked (contains asterisks)
+        if '*' in connection.secret_key:
+            logger.error("[SCAN VIEW] Secret key appears to be masked! Please reconnect AWS credentials.")
+            return error_response(
+                message="Stored credentials are invalid (masked). Please reconnect your AWS account.",
+                code="MASKED_CREDENTIALS",
                 status_code=400
             )
         
@@ -106,12 +127,25 @@ class StartScanView(APIView):
         )
         
         try:
+            # Validate that credentials are not empty
+            if not connection.access_key or not connection.secret_key:
+                logger.error("[SCAN VIEW] AWS credentials are empty")
+                scan.mark_failed("AWS credentials are empty or invalid")
+                return error_response(
+                    message="AWS credentials are empty or invalid. Please reconnect your AWS account.",
+                    code="INVALID_CREDENTIALS",
+                    status_code=400
+                )
+            
             # Initialize scanner with credentials
+            logger.info(f"[SCAN VIEW] Initializing IAM scanner for project {project.name}")
             scanner = IAMScanner(
                 access_key=connection.access_key,
                 secret_key=connection.secret_key,
                 region=connection.region
             )
+            
+            logger.info(f"[SCAN VIEW] Starting IAM scan for project {project.name}")
             
             # Execute scan
             summary = scanner.scan(
@@ -121,13 +155,20 @@ class StartScanView(APIView):
                 scan_groups=scan.scan_groups,
             )
             
+            # Check for critical scan errors (credential validation failed, etc.)
             if summary.error:
+                logger.error(f"[SCAN VIEW] Scan failed: {summary.error}")
                 scan.mark_failed(summary.error)
                 return error_response(
-                    message=f"Scan failed: {summary.error}",
+                    message=summary.error,
                     code="SCAN_FAILED",
-                    status_code=500
+                    status_code=400  # Use 400 for client-side issues (bad credentials)
                 )
+            
+            # Handle empty data - scan succeeded but found nothing
+            if summary.is_empty:
+                logger.info("[SCAN VIEW] Scan completed but no IAM entities found")
+                # This is not an error - just report zero entities
             
             # Update scan with results
             scan.total_entities = summary.total_entities
@@ -141,6 +182,8 @@ class StartScanView(APIView):
             scan.low_count = summary.low_count
             scan.compliant_count = summary.compliant_count
             scan.mark_completed()
+            
+            logger.info(f"[SCAN VIEW] Scan completed: {summary.total_entities} entities, {summary.high_count} high-risk findings")
             
             # Save findings
             for finding in summary.findings:
@@ -163,19 +206,52 @@ class StartScanView(APIView):
             # Auto-generate report
             report = Report.create_from_scan(scan)
             
-            # Return findings
+            # Return response with structure expected by frontend
             response_data = ScanResultDetailSerializer(scan).data
             response_data['report_id'] = report.id
             
+            # Add risk_summary for frontend compatibility
+            response_data['risk_summary'] = {
+                'critical': summary.critical_count,
+                'high': summary.high_count,
+                'medium': summary.medium_count,
+                'low': summary.low_count,
+                'compliant': summary.compliant_count,
+            }
+            
+            # Add scanned counts for frontend
+            response_data['users_scanned'] = summary.total_users
+            response_data['roles_scanned'] = summary.total_roles
+            response_data['policies_scanned'] = summary.total_policies
+            response_data['groups_scanned'] = summary.total_groups
+            
+            # Build appropriate success message
+            if summary.is_empty:
+                message = "Scan completed - No IAM entities found in this AWS account"
+            elif summary.has_findings:
+                message = f"Scan completed - Found {len(summary.findings)} compliance issues"
+            else:
+                message = f"Scan completed - All {summary.total_entities} entities are compliant"
+            
             return success_response(
                 data=response_data,
-                message="Scan completed successfully"
+                message=message
             )
         
         except Exception as e:
-            scan.mark_failed(str(e))
+            import traceback
+            error_message = str(e)
+            full_traceback = traceback.format_exc()
+            
+            logger.error(f"[SCAN VIEW] ========== SCAN ERROR ==========")
+            logger.error(f"[SCAN VIEW] Error type: {type(e).__name__}")
+            logger.error(f"[SCAN VIEW] Error message: {error_message}")
+            logger.error(f"[SCAN VIEW] Full traceback:\n{full_traceback}")
+            logger.error(f"[SCAN VIEW] ================================")
+            
+            scan.mark_failed(error_message)
             return error_response(
-                message=f"Scan failed: {str(e)}",
+                message=f"Scan failed: {error_message}",
                 code="SCAN_ERROR",
                 status_code=500
             )

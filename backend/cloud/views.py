@@ -170,16 +170,22 @@ class CloudConnectView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
         
         # Store or update connection
+        # NOTE: Store the actual credentials for use during scans
+        # In production, these should be encrypted at rest
         connection, created = CloudConnection.objects.update_or_create(
             project=project,
             provider='aws',
             defaults={
                 'access_key': access_key,
-                'secret_key': secret_key[:4] + '*' * (len(secret_key) - 8) + secret_key[-4:],  # Mask secret
+                'secret_key': secret_key,  # Store actual secret (needed for scans)
                 'region': region,
                 'is_valid': True
             }
         )
+        
+        logger.info(f"[CLOUD CONNECT] Stored credentials for project {project_id}")
+        logger.info(f"[CLOUD CONNECT] Access key: {access_key[:8]}...{access_key[-4:]}")
+        logger.info(f"[CLOUD CONNECT] Secret key length: {len(secret_key)} chars")
         
         return Response({
             'success': True,
